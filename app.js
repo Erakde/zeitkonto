@@ -3,8 +3,10 @@
 
 /* ---------------- constants ---------------- */
 const KEY = 'zeitkonto.v1';            // storage key – keep it, or existing data is lost
-const APP_VERSION = 4;                   // raise together with CACHE in sw.js
+const APP_VERSION = 5;                   // raise together with CACHE in sw.js
 const CHANGELOG = {
+  5: ['Reminders to log your times as notifications (default 8:00, 12:00 and 16:00 – change them in Settings → Reminders)',
+      'Cat theme: pinker colors'],
   4: ['Cat theme: calmer texts, colored paws instead of dots for day types'],
   3: ['Themes: pick Classic or the new Cat theme in Settings → Look'],
   2: ['One-tap break button on the Today screen (length set in Settings, undo-able)',
@@ -103,7 +105,8 @@ const holidayName = s => holidaysFor(+s.slice(0,4), S.settings.state)[s] || null
 function defaultState(){
   return { v:1,
     settings:{ targets:[480,480,480,480,480,0,0], state:'none', start: today(), opening:0, csv:'de',
-               autoBreak:true, setupDone:false, lastBackup:null, breakLen:30, seenVersion:APP_VERSION, theme:'classic' },
+               autoBreak:true, setupDone:false, lastBackup:null, breakLen:30, seenVersion:APP_VERSION, theme:'classic',
+               reminders:{ on:false, times:['08:00','12:00','16:00'], workOnly:true } },
     last:{ start:'09:00', end:'17:30', brk:30, loc:'work' },
     entries:[], days:{}, running:null, pause:null };
 }
@@ -118,6 +121,8 @@ function load(){
 function normalize(o){
   const d = defaultState();
   const settings = { ...d.settings, ...(o.settings||{}) };
+  settings.reminders = { ...d.settings.reminders, ...(o.settings?.reminders||{}) };
+  if (!Array.isArray(settings.reminders.times)) settings.reminders.times = [...d.settings.reminders.times];
   if (!o.settings || !('seenVersion' in o.settings)) settings.seenVersion = 1;   // data from version 1
   return { v:1, settings, last:{ ...d.last, ...(o.last||{}) },
     entries: Array.isArray(o.entries) ? o.entries.filter(e => e && e.date && e.start && e.end) : [],
@@ -129,6 +134,7 @@ function save(){
   invalidate();
   try { localStorage.setItem(KEY, JSON.stringify(S)); }
   catch (e) { toast('Could not save – storage unavailable'); }
+  syncReminders();
   if (!persistAsked && navigator.storage && navigator.storage.persist){ persistAsked = true; navigator.storage.persist().catch(()=>{}); }
   render();
 }
@@ -175,7 +181,7 @@ const monthRange = (y, m) => [`${y}-${pad(m+1)}-01`, ymd(new Date(y, m+1, 0))];
 /* ---------------- themes ---------------- */
 const THEMES = {
   classic: { label:'Classic', swatch:['#f4f6fa','#1e40af','#15803d'], meta:'#1e3a8a' },
-  cat:     { label:'Cat',     swatch:['#fbf3ea','#e0703a','#3b2a20'], meta:'#e0703a' },
+  cat:     { label:'Cat',     swatch:['#fdf2f6','#c93f7d','#3d2533'], meta:'#c93f7d' },
 };
 const isCat = () => S.settings.theme === 'cat';
 // texts: the cat theme only changes the save message
@@ -457,7 +463,9 @@ function viewSettings(){
   <div class="row"><span class="spacer small muted" id="setMsg"></span><button class="btn primary" type="submit">Save settings</button></div>
   </form>
 
-  <div class="card mt"><h2>Your data</h2>
+  <div class="mt"></div>
+  ${viewReminders()}
+  <div class="card"><h2>Your data</h2>
     <div class="small muted">Everything is stored only on this device. Save a backup file regularly (e.g. to Google Drive) – you can restore it on any phone or computer.</div>
     <div class="grid2 mt">
       <button class="btn" id="expJson">⬇ Backup (.json)</button>
@@ -660,6 +668,7 @@ const bind = {
       save(); toast('Settings saved');
     });
     $('#csvFmt', v).addEventListener('change', e => { S.settings.csv = e.target.value; save(); });
+    bindReminders(v);
     $('#chkUpd', v).addEventListener('click', () => checkForUpdate(true));
     v.querySelectorAll('[data-theme-pick]').forEach(b => b.addEventListener('click', () => {
       S.settings.theme = b.dataset.themePick; save(); toast(isCat() ? 'Cat theme on' : 'Classic theme on'); }));
@@ -686,6 +695,155 @@ const bind = {
     if (navigator.storage?.persisted) navigator.storage.persisted().then(p => { const el = $('#persist', v); if (el) el.textContent = p ? 'Storage: protected from automatic clean-up ✓' : 'Storage: not yet protected – install the app to your home screen.'; });
   },
 };
+
+/* ---------------- reminders ----------------
+   Notifications are shown through the service worker (Android needs that).
+   1. While the app is open or was used recently, a timer fires at each reminder time.
+   2. The installed app also asks Chrome for "periodic background sync": Chrome wakes sw.js now and then
+      (when is up to Chrome) and it shows a reminder that is due. Best effort, can be late.
+   3. For alarms that always ring on time, the times can be exported as repeating calendar events (.ics). */
+const R = () => S.settings.reminders;
+const REM_DATA = 'zeitkonto-data';                     // same cache name as DATA in sw.js
+const notifSupported = () => 'Notification' in window && 'serviceWorker' in navigator;
+const sortTimes = a => [...new Set(a.filter(x => /^\d\d:\d\d$/.test(x)))].sort();
+// should a reminder go off on this date?
+function remindOn(s){
+  if (!R().workOnly) return true;
+  const x = day(s);
+  return x.base > 0 && !x.hol && !['vacation','sick','holiday','flex'].includes(x.type);
+}
+function remindBody(){
+  const x = day(today());
+  if (S.running) return `Clocked in since ${S.running.start}. Log your breaks and remember to clock out.`;
+  if (x.ents.length) return `Today so far: ${fmtDur(x.worked)} of ${fmtDur(x.target)}. Anything to add?`;
+  return isCat() ? 'Meow! Time to log your working hours 🐾' : 'Time to log your working hours ⏱';
+}
+async function showReminder(test){
+  const reg = swReg || (navigator.serviceWorker && await navigator.serviceWorker.getRegistration());
+  const opts = { body: remindBody(), tag:'zk-reminder', renotify:true, icon:'icons/icon-192.png', badge:'icons/icon-192.png', data:{ url:'./' } };
+  if (reg?.showNotification) return reg.showNotification('Zeitkonto', opts);
+  if (test) new Notification('Zeitkonto', opts);          // no service worker (e.g. opened as a local file)
+}
+let remTimer = null, remLastKey = null;
+async function remLast(){
+  try { const r = await (await caches.open(REM_DATA)).match('reminders-last.json'); return r ? (await r.json()).key : remLastKey; }
+  catch { return remLastKey; }
+}
+async function remSetLast(key){
+  remLastKey = key;
+  try { await (await caches.open(REM_DATA)).put('reminders-last.json', new Response(JSON.stringify({ key }))); } catch {}
+}
+function scheduleReminders(){
+  clearTimeout(remTimer); remTimer = null;
+  if (!R().on || !notifSupported() || Notification.permission !== 'granted') return;
+  const times = sortTimes(R().times); if (!times.length) return;
+  const now = new Date();
+  let next = null;
+  for (let i = 0; i < 14 && !next; i++){
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i), s = ymd(d);
+    if (!remindOn(s)) continue;
+    for (const hm of times){
+      const [h, m] = hm.split(':').map(Number), at = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m);
+      if (at > now){ next = { at, key:`${s} ${hm}` }; break; }
+    }
+  }
+  if (!next) return;
+  // wake at least every 30 min, so a sleeping phone or a changed clock doesn't throw us off much
+  const wait = Math.min(next.at - now, 30 * 60e3);
+  remTimer = setTimeout(async () => {
+    if (Date.now() >= next.at - 1000 && ((await remLast()) || '') < next.key){
+      await remSetLast(next.key); invalidate(); showReminder().catch(() => {});
+    }
+    scheduleReminders();
+  }, Math.max(1000, wait));
+}
+// hand the reminder plan to the service worker (for background wake-ups) and re-arm the timer
+async function syncReminders(){
+  scheduleReminders();
+  if (!('caches' in window)) return;
+  const days = {};
+  if (R().on) for (let i = 0, s = today(); i < 120; i++, s = addDays(s, 1)) if (remindOn(s)) days[s] = true;
+  try { await (await caches.open(REM_DATA)).put('reminders.json', new Response(JSON.stringify({ on: R().on, times: sortTimes(R().times), days }))); } catch {}
+  try {
+    const reg = swReg || (navigator.serviceWorker && await navigator.serviceWorker.getRegistration());
+    if (!reg?.periodicSync) return;
+    if (R().on){
+      const p = await navigator.permissions.query({ name:'periodic-background-sync' });
+      if (p.state === 'granted') await reg.periodicSync.register('zk-reminder', { minInterval: 60 * 60e3 });
+    } else await reg.periodicSync.unregister('zk-reminder');
+  } catch {}
+}
+async function enableReminders(){
+  if (!notifSupported()){ toast('This browser can’t show notifications'); return false; }
+  let p = Notification.permission;
+  if (p === 'default') p = await Notification.requestPermission();
+  if (p !== 'granted'){ toast('Notifications are blocked – allow them in the phone’s settings'); return false; }
+  R().on = true; save(); return true;
+}
+function viewReminders(){
+  const r = R(), perm = notifSupported() ? Notification.permission : 'unsupported';
+  return `<div class="card"><h2>Reminders</h2>
+    <label class="row" style="gap:12px;cursor:pointer"><input type="checkbox" id="remOn" class="bigcheck" ${r.on ? 'checked' : ''} ${perm==='unsupported'?'disabled':''}>
+      <span class="spacer"><strong>Remind me to log my times</strong><div class="small muted">${perm==='unsupported' ? 'Notifications are not supported in this browser.' : 'A notification at these times'}</div></span></label>
+    ${r.on && perm === 'denied' ? `<div class="warn mt">Notifications are blocked. Allow them for Zeitkonto in your phone’s settings.</div>` : ''}
+    <ul class="list mt">${r.times.map((t, i) => `<li><span class="muted small" style="min-width:84px">Reminder ${i+1}</span>
+        <label class="f spacer"><input type="time" data-rem="${i}" value="${esc(t)}" aria-label="Reminder ${i+1}"></label>
+        <button class="iconbtn" data-remdel="${i}" aria-label="Remove reminder ${i+1}">✕</button></li>`).join('')
+      || '<li class="small muted">No reminder times.</li>'}</ul>
+    <div class="row"><button class="linkbtn" id="remAdd" ${r.times.length >= 8 ? 'disabled' : ''}>+ Add a time</button><span class="spacer"></span>
+      <button class="linkbtn small" id="remReset">Reset to 8 · 12 · 16</button></div>
+    <label class="small row mt" style="gap:8px"><input type="checkbox" id="remWork" ${r.workOnly ? 'checked' : ''}> Only on working days (skip weekends, holidays, vacation, sick days)</label>
+    <div class="grid2 mt"><button class="btn" id="remTest">🔔 Test</button><button class="btn" id="remIcs">📅 Add to calendar</button></div>
+    <div class="small muted mt">Reminders are on time while Zeitkonto is open or was used shortly before. When the app has been
+      closed for a while, Android only delivers them when it next wakes the app, which can be late. For alarms that always ring
+      on time, use <em>Add to calendar</em> and open the file with your calendar app.</div>
+  </div>`;
+}
+function bindReminders(v){
+  const r = R();
+  $('#remOn', v).addEventListener('change', async e => {
+    if (e.target.checked){ if (await enableReminders()) toast('Reminders on'); else e.target.checked = false; }
+    else { r.on = false; save(); toast('Reminders off'); }
+  });
+  v.querySelectorAll('[data-rem]').forEach(inp => inp.addEventListener('change', () => {
+    if (!inp.value) return;
+    r.times[+inp.dataset.rem] = inp.value; r.times = sortTimes(r.times); save(); toast('Reminder times saved'); }));
+  v.querySelectorAll('[data-remdel]').forEach(b => b.addEventListener('click', () => { r.times.splice(+b.dataset.remdel, 1); save(); }));
+  $('#remAdd', v).addEventListener('click', () => {
+    const last = r.times.length ? hm2min(r.times[r.times.length-1]) : 7*60, n = Math.min(last + 60, 23*60+59);
+    r.times = sortTimes([...r.times, `${pad(Math.floor(n/60))}:${pad(n%60)}`]); save(); });
+  $('#remReset', v).addEventListener('click', () => { r.times = ['08:00','12:00','16:00']; save(); toast('Reminder times reset'); });
+  $('#remWork', v).addEventListener('change', e => { r.workOnly = e.target.checked; save(); });
+  $('#remTest', v).addEventListener('click', async () => {
+    if (!notifSupported()){ toast('This browser can’t show notifications'); return; }
+    if (Notification.permission !== 'granted' && (await Notification.requestPermission()) !== 'granted'){ toast('Notifications are blocked'); return; }
+    try { await showReminder(true); } catch { toast('Could not show a notification'); }
+  });
+  $('#remIcs', v).addEventListener('click', shareIcs);
+}
+/* one repeating calendar event with an alarm per reminder time */
+function icsBlob(){
+  const r = R(), BY = ['MO','TU','WE','TH','FR','SA','SU'];
+  const wd = r.workOnly ? S.settings.targets.map((m, i) => m > 0 ? i : -1).filter(i => i >= 0) : [0,1,2,3,4,5,6];
+  let first = today(); while (!wd.includes(dow(first))) first = addDays(first, 1);
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  const ev = sortTimes(r.times).map(t => ['BEGIN:VEVENT', `UID:zeitkonto-reminder-${t.replace(':','')}@zeitkonto`, `DTSTAMP:${stamp}`,
+    `DTSTART:${first.replace(/-/g, '')}T${t.replace(':','')}00`, 'DURATION:PT5M', `RRULE:FREQ=WEEKLY;BYDAY=${wd.map(i => BY[i]).join(',')}`,
+    'SUMMARY:⏱ Log your working hours (Zeitkonto)', 'TRANSP:TRANSPARENT',
+    'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Log your working hours in Zeitkonto', 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT'].join('\r\n'));
+  return new Blob([['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Zeitkonto//Reminders//EN', 'CALSCALE:GREGORIAN', ...ev, 'END:VCALENDAR'].join('\r\n') + '\r\n'],
+    { type:'text/calendar;charset=utf-8' });
+}
+async function shareIcs(){
+  if (!R().times.length){ toast('Add a reminder time first'); return; }
+  if (R().workOnly && !S.settings.targets.some(m => m > 0)){ toast('Set your target hours first'); return; }
+  const file = new File([icsBlob()], 'zeitkonto-reminders.ics', { type:'text/calendar' });
+  if (navigator.canShare?.({ files:[file] })){
+    try { await navigator.share({ files:[file], title:'Zeitkonto reminders' }); return; }
+    catch (err) { if (err.name === 'AbortError') return; }
+  }
+  download(file.name, file);
+}
 
 /* ---------------- export ---------------- */
 const backupName = () => `zeitkonto-backup-${today()}.json`;
@@ -750,5 +908,6 @@ if (S.settings.seenVersion !== APP_VERSION){
   if (was && was < APP_VERSION) setTimeout(() => toast(`Updated to version ${APP_VERSION}`, 'What’s new', () => { setTab('set'); setTimeout(() => { const d = $('#whatsNew'); if (d){ d.open = true; d.scrollIntoView({ block:'center' }); } }, 50); }), 400);
 }
 // re-render after midnight / when returning to the app so "today" stays right; also look for updates
-document.addEventListener('visibilitychange', () => { if (!document.hidden){ invalidate(); render(); checkForUpdate(false); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden){ invalidate(); render(); checkForUpdate(false); syncReminders(); } });
+syncReminders();
 window.__zk = { day, agg, accountAt, holidaysFor, parseDur, get S(){ return S; } }; // for debugging

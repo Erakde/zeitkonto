@@ -41,6 +41,12 @@ Keep using the installed app (not the browser tab): Android then protects its st
    skipped unless you untick that option).
 4. **Balances**: year → months → ISO weeks → days, each with worked/target/balance.
 5. **Look**: Settings → *Look* switches between the Classic and the Cat theme.
+6. **Reminders**: Settings → *Reminders* → tick *Remind me to log my times* and allow notifications.
+   Default times are 8:00, 12:00 and 16:00; change, add or remove times there. By default they only ring on working days.
+   Android pauses web apps in the background, so reminders are exact while Zeitkonto is open or was used shortly before;
+   otherwise they can arrive late. For alarms that always ring on time, tap **Add to calendar** and open the
+   `.ics` file with your calendar app (Google Calendar on Android can't open it directly: import it at
+   calendar.google.com → Settings → Import & export, or use e.g. Samsung Calendar).
 
 ### How days count
 
