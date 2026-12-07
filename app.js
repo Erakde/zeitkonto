@@ -6,6 +6,7 @@ const KEY = 'zeitkonto.v1';            // storage key – keep it, or existing d
 const APP_VERSION = 5;                   // raise together with CACHE in sw.js
 const CHANGELOG = {
   5: ['Reminders to log your times as notifications (default 8:00, 12:00 and 16:00 – change them in Settings → Reminders)',
+      'The main balance now starts fresh every month; year and overall balance are on the Balances tab',
       'Cat theme: pinker colors'],
   4: ['Cat theme: calmer texts, colored paws instead of dots for day types'],
   3: ['Themes: pick Classic or the new Cat theme in Settings → Look'],
@@ -186,7 +187,7 @@ const THEMES = {
 const isCat = () => S.settings.theme === 'cat';
 // texts: the cat theme only changes the save message
 const TX = {
-  account:   () => 'Time account (overall)',
+  account:   m  => `${m} balance`,
   clocked:   () => 'Clocked in',
   breakBtn:  L  => `☕ Break ${L} min`,
   breakDone: L  => `☕ ${L} min break logged`,
@@ -224,8 +225,9 @@ document.querySelectorAll('.tabbar button').forEach(b => b.addEventListener('cli
 function render(){
   applyTheme();
   document.querySelectorAll('.tabbar button').forEach(b => b.dataset.tab === tab ? b.setAttribute('aria-current','page') : b.removeAttribute('aria-current'));
-  const acc = accountAt(today());
-  $('#topBalance').innerHTML = `<span class="${balCls(acc)}">${fmtBal(acc)}</span>`;
+  // the headline balance is this month's (it starts at ±0 on the 1st); year/overall live on the Balances tab
+  const n = new Date(), mb = agg(monthRange(n.getFullYear(), n.getMonth())[0], today()).balance;
+  $('#topBalance').innerHTML = `<span class="muted small">${MONTHS[n.getMonth()].slice(0,3)}</span> <span class="${balCls(mb)}">${fmtBal(mb)}</span>`;
   const v = $('#view');
   v.innerHTML = tab === 'home' ? viewHome() : tab === 'cal' ? viewCal() : tab === 'sum' ? viewSum() : viewSettings();
   bind[tab]?.(v);
@@ -233,8 +235,8 @@ function render(){
 
 /* ---------------- Today view ---------------- */
 function viewHome(){
-  const t = today(), acc = accountAt(t), d = parseD(t);
-  const wk = agg(mondayOf(t), t), [m0] = monthRange(d.getFullYear(), d.getMonth()), mo = agg(m0, t), yr = agg(`${d.getFullYear()}-01-01`, t);
+  const t = today(), d = parseD(t);
+  const wk = agg(mondayOf(t), t), [m0] = monthRange(d.getFullYear(), d.getMonth()), mo = agg(m0, t);
   const td = day(t);
   const recent = []; for (let s = t, i = 0; i < 10; i++, s = addDays(s,-1)){ const x = day(s); if (x.ents.length || x.explicit) recent.push(x); }
   const backupDays = S.settings.lastBackup ? Math.floor((Date.now() - S.settings.lastBackup)/864e5) : null;
@@ -244,14 +246,15 @@ function viewHome(){
      <button class="btn primary mt" data-go="set">Open settings</button></div>` : ''}
   ${S.entries.length >= 5 && (backupDays === null || backupDays > 30) ? `<div class="card banner small">Your data lives only on this phone. ${backupDays===null?'You have never made a backup.':`Last backup ${backupDays} days ago.`} <button class="linkbtn" data-go="set">Back up now</button></div>` : ''}
   <div class="card hero">${isCat() ? '<div class="ears" aria-hidden="true"><i></i><i></i></div>' : ''}
-    <div class="label">${TX.account()}</div>
-    <div class="big ${balCls(acc)}">${fmtBal(acc)}</div>
+    <div class="label">${TX.account(MONTHS[d.getMonth()])}</div>
+    <div class="big ${balCls(mo.balance)}">${fmtBal(mo.balance)}</div>
     <div class="stats">
+      <div class="stat"><div class="k">Today</div><div class="v ${balCls(td.balance)}">${td.counted ? fmtBal(td.balance) : '–'}</div></div>
       <div class="stat"><div class="k">This week</div><div class="v ${balCls(wk.balance)}">${fmtBal(wk.balance)}</div></div>
-      <div class="stat"><div class="k">${MONTHS[d.getMonth()]}</div><div class="v ${balCls(mo.balance)}">${fmtBal(mo.balance)}</div></div>
-      <div class="stat"><div class="k">${d.getFullYear()}</div><div class="v ${balCls(yr.balance)}">${fmtBal(yr.balance)}</div></div>
+      <div class="stat"><div class="k">Worked</div><div class="v">${fmtDur(mo.worked)}</div></div>
     </div>
-    <div class="small muted mt num">This week: ${fmtDur(wk.worked)} worked of ${fmtDur(wk.target)}</div>
+    <div class="small muted mt num">${MONTHS[d.getMonth()]}: ${fmtDur(mo.worked)} worked of ${fmtDur(mo.target)} · week: ${fmtDur(wk.worked)} of ${fmtDur(wk.target)}</div>
+    <button class="linkbtn small" data-go="sum">Year &amp; overall balance ›</button>
   </div>
 
   <div class="card">
@@ -423,8 +426,9 @@ function viewSum(){
       <div class="stat"><div class="k">Target</div><div class="v">${fmtDur(yr.target)}</div></div>
       <div class="stat"><div class="k">Year balance</div><div class="v ${balCls(yr.balance)}">${fmtBal(yr.balance)}</div></div>
     </div>
-    <div class="small muted mt">Account ${y < new Date().getFullYear() ? 'at year end' : 'today'}: <strong class="${balCls(accountAt(upto))}">${fmtBal(accountAt(upto))}</strong>
-      ${Object.keys(counts).length ? '<br>' + Object.entries(counts).map(([k,n]) => `${TYPES[k].label}: ${n} d`).join(' · ') : ''}</div>
+    <div class="stat mt"><div class="k">Overall account ${y < new Date().getFullYear() ? 'at end of ' + y : 'today'} (all months since ${parseD(S.settings.start).toLocaleDateString('de-DE')}, incl. opening balance)</div>
+      <div class="v ${balCls(accountAt(upto))}" style="font-size:1.4rem">${fmtBal(accountAt(upto))}</div></div>
+    ${Object.keys(counts).length ? `<div class="small muted mt">${Object.entries(counts).map(([k,n]) => `${TYPES[k].label}: ${n} d`).join(' · ')}</div>` : ''}
   </div>
   <div class="card"><h2>Months → weeks → days</h2>${months || '<div class="small muted">Nothing tracked in this year.</div>'}
     <div class="small muted mt">Weeks are ISO weeks (Mon–Sun) and appear under the month that contains their Thursday.</div></div>`;

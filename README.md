@@ -39,7 +39,9 @@ Keep using the installed app (not the browser tab): Android then protects its st
    public holiday or overtime off (*Gleittag*). To mark many days at once, tap **Select several days**,
    tap the first and last day, **Fill range**, then pick the type (weekends and public holidays are
    skipped unless you untick that option).
-4. **Balances**: year → months → ISO weeks → days, each with worked/target/balance.
+4. **Balances**: the **Today** screen and the top bar show this month's balance, which starts at ±0 on the 1st of each month.
+   Your year balance and overall account (all months plus the opening balance) are on the **Balances** tab
+   (or tap *Year & overall balance ›* on Today), with year → months → ISO weeks → days, each with worked/target/balance.
 5. **Look**: Settings → *Look* switches between the Classic and the Cat theme.
 6. **Reminders**: Settings → *Reminders* → tick *Remind me to log my times* and allow notifications.
    Default times are 8:00, 12:00 and 16:00; change, add or remove times there. By default they only ring on working days.
